@@ -1,8 +1,7 @@
 //! GET-only broker policy must reject create before any piped bytes or HTTP reach the guest.
 use dekopon_broker::{
     AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
-    CredentialStore, IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine,
-    PolicyWorld,
+    IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, asset::AssetInputs};
 use dekopon_broker_protocol::TraceParent;
@@ -55,7 +54,8 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
         provider,
         effect: EffectKind::ReadOnly,
         risk: RiskLevel::Low,
-        credential: None,
+        default_secret_use: None,
+        egress_profile: None,
         constraints: ExecutionConstraints {
             timeout_ms: 5_000,
             http: Some(HttpConstraints {
@@ -66,6 +66,8 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
                 max_response_bytes: 65_536,
                 allow_plaintext_loopback: true,
                 propagate_trace: false,
+                signed_download: None,
+                request_templates: vec![],
             }),
             storage: None,
             asset: None,
@@ -76,10 +78,8 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
     let broker = Broker::new(
         registry,
         principal("broker-test"),
-        "policy-test".into(),
         PolicyEngine::new(policy, &world).expect("Cedar policy"),
         ConstraintCatalog::new([(get, constraints)]).expect("GET-only catalog"),
-        CredentialStore::empty(),
         IdentityDirectory::empty(),
         Arc::clone(&audit),
         BrokerLimits::default(),
@@ -91,7 +91,7 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
             agent: "placeholder-test".parse::<AgentId>().expect("agent"),
         },
         principal("gateway"),
-        "slack.t0123abc.u9xyz".parse().expect("route"),
+        "drn:slack:user:t0123abc:u9xyz".parse().expect("route"),
     )
     .expect("attested context");
     // No server exists at :9. If policy wrongly grants POST, the result differs from Denied.

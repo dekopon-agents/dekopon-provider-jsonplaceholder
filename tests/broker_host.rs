@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 /// A W3C trace identifier: 16 non-zero bytes rendered as 32 lowercase hex digits.
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const POLICY_DIGEST: &str = "bcf1ebd46512aa132820924a3a219e4b4ffd1e57dead39dcdc76b45fa6008f9e";
 
 fn component() -> PathBuf {
     PathBuf::from(
@@ -73,7 +74,7 @@ fn authorized(
             "broker-test"
                 .parse::<PrincipalId>()
                 .expect("valid principal"),
-            "policy-test".to_owned(),
+            POLICY_DIGEST.to_owned(),
             constraints,
         )
         .expect("bounded fixture authorization")
@@ -105,6 +106,8 @@ fn profile(authority: &str, method: &str) -> ExecutionConstraints {
             // Plaintext is test-only and independently restricted to the exact loopback socket.
             allow_plaintext_loopback: true,
             propagate_trace: false,
+            signed_download: None,
+            request_templates: vec![],
         }),
         asset: None,
         storage: None,
@@ -335,7 +338,9 @@ async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
     assert!(matches!(
         denied.error.as_ref(),
         BrokerHostError::HostCallRejected {
-            reason: "denied",
+            reason: dekopon_broker_host::HostCallRejection::Http(
+                dekopon_broker_host::PolicyViolation::Denied
+            ),
             ..
         }
     ));
