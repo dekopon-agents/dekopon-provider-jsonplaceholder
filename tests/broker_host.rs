@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 /// A W3C trace identifier: 16 non-zero bytes rendered as 32 lowercase hex digits.
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const POLICY_DIGEST: &str = "bcf1ebd46512aa132820924a3a219e4b4ffd1e57dead39dcdc76b45fa6008f9e";
 
 fn component() -> PathBuf {
     PathBuf::from(
@@ -73,7 +74,7 @@ fn authorized(
             "broker-test"
                 .parse::<PrincipalId>()
                 .expect("valid principal"),
-            "policy-test".to_owned(),
+            POLICY_DIGEST.to_owned(),
             constraints,
         )
         .expect("bounded fixture authorization")
