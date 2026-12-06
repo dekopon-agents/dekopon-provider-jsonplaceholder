@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.1] - 2026-12-06
+
+- Refuse a null baseUrl and update the SDK and test harness to patched dependencies.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
