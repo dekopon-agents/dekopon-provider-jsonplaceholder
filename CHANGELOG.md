@@ -1,11 +1,5 @@
 # Changelog
 
-## [0.8.0] - 2026-12-22
-
-- Pin release preparation to the current shared workflow
-- ci: run for the merge queue (#19)
-- ci: report component size; update wasmtime to 50.0.5 (#20)
-
 ## [0.7.1] - 2026-12-06
 
 - Refuse a null baseUrl and update the SDK and test harness to patched dependencies.
