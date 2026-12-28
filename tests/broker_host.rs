@@ -2,11 +2,10 @@
 //! No test resolves or contacts a public hostname.
 
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::TcpListener,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::PathBuf,
-    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -20,7 +19,7 @@ use dekopon_capability::{
     AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation,
     broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, TraceId};
+use dekopon_core::Actor;
 use dekopon_provider_sdk::CommandRunOutcome;
 use serde_json::{Value, json};
 
@@ -28,21 +27,22 @@ use serde_json::{Value, json};
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const POLICY_DIGEST: &str = "bcf1ebd46512aa132820924a3a219e4b4ffd1e57dead39dcdc76b45fa6008f9e";
 
-fn component() -> PathBuf {
-    PathBuf::from(
-        std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
-            .expect("DEKOPON_PROVIDER_COMPONENT must point at the built component"),
-    )
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn component() -> TestResult<PathBuf> {
+    std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
+        .map(PathBuf::from)
+        .ok_or_else(|| "DEKOPON_PROVIDER_COMPONENT must point at the built component".into())
 }
 
-fn owner_settings(base_url: &str) -> BrokerHostOptions {
-    BrokerHostOptions {
+fn owner_settings(base_url: &str) -> TestResult<BrokerHostOptions> {
+    Ok(BrokerHostOptions {
         provider_settings: std::sync::Arc::new(std::collections::BTreeMap::from([(
-            "jsonplaceholder".parse().expect("provider ID"),
+            "jsonplaceholder".parse()?,
             json!({"baseUrl": base_url}).to_string(),
         )])),
         ..BrokerHostOptions::default()
-    }
+    })
 }
 
 fn authorized(
@@ -50,39 +50,29 @@ fn authorized(
     capability: &str,
     input: Value,
     constraints: ExecutionConstraints,
-) -> AuthorizedInvocation {
+) -> TestResult<AuthorizedInvocation> {
     let proposal = ProposedInvocation::new(
-        id.parse::<InvocationId>().expect("valid invocation ID"),
-        capability
-            .parse::<CapabilityId>()
-            .expect("valid capability"),
+        id.parse()?,
+        capability.parse()?,
         Actor::Agent {
-            agent: "jsonplaceholder-test"
-                .parse::<AgentId>()
-                .expect("valid agent"),
+            agent: "jsonplaceholder-test".parse()?,
         },
-        TRACE_ID.parse::<TraceId>().expect("valid trace"),
+        TRACE_ID.parse()?,
         input,
     );
-    AuthorizationGate::new()
-        .authorize(
-            proposal,
-            "jsonplaceholder"
-                .parse::<ProviderId>()
-                .expect("valid provider"),
-            format!("decision-{id}"),
-            "broker-test"
-                .parse::<PrincipalId>()
-                .expect("valid principal"),
-            POLICY_DIGEST.to_owned(),
-            constraints,
-        )
-        .expect("bounded fixture authorization")
+    Ok(AuthorizationGate::new().authorize(
+        proposal,
+        "jsonplaceholder".parse()?,
+        format!("decision-{id}"),
+        "broker-test".parse()?,
+        POLICY_DIGEST.to_owned(),
+        constraints,
+    )?)
 }
 
-fn streams() -> (AssetInputs, UnixStream) {
-    let (stdout, peer) = UnixStream::pair().expect("stdout pipe");
-    (
+fn streams() -> io::Result<(AssetInputs, UnixStream)> {
+    let (stdout, peer) = UnixStream::pair()?;
+    Ok((
         AssetInputs {
             streams: Some(Streams {
                 stdin: None,
@@ -91,7 +81,7 @@ fn streams() -> (AssetInputs, UnixStream) {
             ..AssetInputs::default()
         },
         peer,
-    )
+    ))
 }
 
 fn profile(authority: &str, method: &str) -> ExecutionConstraints {
@@ -115,66 +105,85 @@ fn profile(authority: &str, method: &str) -> ExecutionConstraints {
     }
 }
 
-fn mock_http(response: Vec<u8>) -> (String, mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback fixture");
-    let address = listener.local_addr().expect("fixture address");
-    let (sender, receiver) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept fixture request");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
+type Server = thread::JoinHandle<io::Result<Vec<u8>>>;
+
+fn mock_http(status: &str, body: Value) -> TestResult<(String, Server)> {
+    let response = response(status, body)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let handle = thread::Builder::new().spawn(move || {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
         loop {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => {
-                    request.extend_from_slice(&buffer[..read]);
-                    if let Some(headers_end) = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                        .map(|offset| offset + 4)
-                    {
-                        let headers = String::from_utf8_lossy(&request[..headers_end]);
-                        let content_length = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= headers_end + content_length {
-                            break;
-                        }
-                    }
+            let read = stream.read(&mut buffer)?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(headers_end) = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|offset| offset + 4)
+            {
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let content_length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>())
+                    .transpose()
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+                    .unwrap_or(0);
+                if request.len() - headers_end >= content_length {
+                    break;
                 }
-                Err(error) => panic!("read request: {error}"),
             }
         }
-        sender.send(request).expect("record request");
-        stream.write_all(&response).expect("write response");
-        stream.flush().expect("flush response");
-    });
-    (format!("127.0.0.1:{}", address.port()), receiver, handle)
+        stream.write_all(&response)?;
+        stream.flush()?;
+        Ok(request)
+    })?;
+    Ok((address.to_string(), handle))
 }
 
-fn response(status: &str, body: Value) -> Vec<u8> {
-    let body = serde_json::to_vec(&body).expect("fixture serializes");
+fn response(status: &str, body: Value) -> serde_json::Result<Vec<u8>> {
+    let body = serde_json::to_vec(&body)?;
     let mut wire = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
     wire.extend(body);
-    wire
+    Ok(wire)
+}
+
+#[test]
+fn fixture_rejects_invalid_lengths_and_truncated_bodies() -> TestResult {
+    for (length, expected) in [
+        ("invalid", io::ErrorKind::InvalidData),
+        ("2", io::ErrorKind::UnexpectedEof),
+    ] {
+        let (authority, server) = mock_http("200 OK", json!({}))?;
+        let mut client = std::net::TcpStream::connect(authority)?;
+        write!(
+            client,
+            "POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\nx"
+        )?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        let error = server
+            .join()
+            .expect("fixture exits")
+            .expect_err("bad request");
+        assert_eq!(error.kind(), expected);
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn broker_loads_exact_separated_manifest_with_the_placeholder_command_word() {
-    let registry = BrokerProviderRegistry::load([component()], BrokerHostLimits::default())
+async fn broker_loads_exact_separated_manifest_with_the_placeholder_command_word() -> TestResult {
+    let registry = BrokerProviderRegistry::load([component()?], BrokerHostLimits::default())
         .await
         .expect("broker linker loads HTTP provider");
     assert_eq!(registry.command_words(), ["placeholder"]);
@@ -189,13 +198,14 @@ async fn broker_loads_exact_separated_manifest_with_the_placeholder_command_word
         manifest.capabilities[1].id.as_str(),
         "jsonplaceholder.posts.create"
     );
+    Ok(())
 }
 
 /// The shipped component's `run-command` export, through the broker host: a well-formed argv is a
 /// proposal and nothing more, and a usage error is rendered text that authorizes nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn placeholder_word_proposes_or_renders_through_the_run_command_export() {
-    let registry = BrokerProviderRegistry::load([component()], BrokerHostLimits::default())
+async fn placeholder_word_proposes_or_renders_through_the_run_command_export() -> TestResult {
+    let registry = BrokerProviderRegistry::load([component()?], BrokerHostLimits::default())
         .await
         .expect("broker linker loads HTTP provider");
     let argv = |words: &[&str]| {
@@ -252,23 +262,24 @@ async fn placeholder_word_proposes_or_renders_through_the_run_command_export() {
         stderr.contains("Usage: placeholder posts get --post-id <ID>"),
         "{stderr}"
     );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exact_get_grant_executes_one_bounded_request_and_records_authority() {
-    let (authority, received, server) = mock_http(response(
+async fn exact_get_grant_executes_one_bounded_request_and_records_authority() -> TestResult {
+    let (authority, server) = mock_http(
         "200 OK",
         json!({"userId": 2, "id": 7, "title": "mock", "body": "body"}),
-    ));
+    )?;
     let registry = BrokerProviderRegistry::load_with_options(
-        [component()],
+        [component()?],
         BrokerHostLimits::default(),
         None,
-        &owner_settings(&format!("http://{authority}/fixture")),
+        &owner_settings(&format!("http://{authority}/fixture"))?,
     )
     .await
     .expect("broker loads component");
-    let (assets, mut stdout) = streams();
+    let (assets, mut stdout) = streams()?;
     let output = registry
         .invoke(
             authorized(
@@ -276,7 +287,7 @@ async fn exact_get_grant_executes_one_bounded_request_and_records_authority() {
                 "jsonplaceholder.posts.get",
                 json!({"postId": 7}),
                 profile(&authority, "GET"),
-            ),
+            )?,
             None,
             assets,
         )
@@ -295,27 +306,27 @@ async fn exact_get_grant_executes_one_bounded_request_and_records_authority() {
     assert_eq!(output.http_calls[0].method, "GET");
     assert_eq!(output.http_calls[0].status, Some(200));
     assert!(!output.http_calls[0].credential_injected);
-    let wire = received.recv().expect("request recorded");
+    let wire = server.join().expect("fixture exits")?;
     assert!(wire.starts_with(b"GET /fixture/posts/7 HTTP/1.1\r\n"));
     assert!(
         !String::from_utf8_lossy(&wire)
             .to_ascii_lowercase()
             .contains("authorization:")
     );
-    server.join().expect("fixture exits");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
-    let (authority, received, server) = mock_http(response(
+async fn create_requires_an_independent_post_grant_and_sends_exact_json() -> TestResult {
+    let (authority, server) = mock_http(
         "201 Created",
         json!({"userId": 3, "id": 101, "title": "created", "body": "payload"}),
-    ));
+    )?;
     let registry = BrokerProviderRegistry::load_with_options(
-        [component()],
+        [component()?],
         BrokerHostLimits::default(),
         None,
-        &owner_settings(&format!("http://{authority}/fixture")),
+        &owner_settings(&format!("http://{authority}/fixture"))?,
     )
     .await
     .expect("broker loads component");
@@ -329,7 +340,7 @@ async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
                     "userId": 3, "title": "created", "body": "payload"
                 }),
                 profile(&authority, "GET"),
-            ),
+            )?,
             None,
             AssetInputs::default(),
         )
@@ -346,7 +357,7 @@ async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
     ));
     assert!(denied.http_calls.is_empty());
 
-    let (assets, mut stdout) = streams();
+    let (assets, mut stdout) = streams()?;
     let output = registry
         .invoke(
             authorized(
@@ -356,7 +367,7 @@ async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
                     "userId": 3, "title": "created", "body": "payload"
                 }),
                 profile(&authority, "POST"),
-            ),
+            )?,
             None,
             assets,
         )
@@ -371,7 +382,7 @@ async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
     assert_eq!(output.capability.as_str(), "jsonplaceholder.posts.create");
     assert_eq!(output.http_calls[0].method, "POST");
     assert_eq!(output.http_calls[0].authority, authority);
-    let wire = received.recv().expect("request recorded");
+    let wire = server.join().expect("fixture exits")?;
     assert!(wire.starts_with(b"POST /fixture/posts HTTP/1.1\r\n"));
     let body = wire
         .windows(4)
@@ -382,20 +393,20 @@ async fn create_requires_an_independent_post_grant_and_sends_exact_json() {
         serde_json::from_slice::<Value>(body).expect("JSON request"),
         json!({"userId": 3, "title": "created", "body": "payload"})
     );
-    server.join().expect("fixture exits");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn post_effect_response_failure_is_reported_as_potentially_executed() {
-    let (authority, received, server) = mock_http(response(
+async fn post_effect_response_failure_is_reported_as_potentially_executed() -> TestResult {
+    let (authority, server) = mock_http(
         "201 Created",
         json!({"userId": 9, "id": 101, "title": "wrong", "body": "wrong"}),
-    ));
+    )?;
     let registry = BrokerProviderRegistry::load_with_options(
-        [component()],
+        [component()?],
         BrokerHostLimits::default(),
         None,
-        &owner_settings(&format!("http://{authority}/fixture")),
+        &owner_settings(&format!("http://{authority}/fixture"))?,
     )
     .await
     .expect("broker loads component");
@@ -408,7 +419,7 @@ async fn post_effect_response_failure_is_reported_as_potentially_executed() {
                     "userId": 3, "title": "created", "body": "payload"
                 }),
                 profile(&authority, "POST"),
-            ),
+            )?,
             None,
             AssetInputs::default(),
         )
@@ -421,19 +432,19 @@ async fn post_effect_response_failure_is_reported_as_potentially_executed() {
     assert_eq!(failure.http_calls.len(), 1);
     assert_eq!(failure.http_calls[0].status, Some(201));
     assert!(
-        received
-            .recv()
-            .expect("request executed")
+        server
+            .join()
+            .expect("fixture exits")?
             .starts_with(b"POST /fixture/posts")
     );
-    server.join().expect("fixture exits");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bounded_response_runs_under_committed_fuel_and_memory_ceilings() {
+async fn bounded_response_runs_under_committed_fuel_and_memory_ceilings() -> TestResult {
     const FUEL: u64 = 64_000_000;
     const MEMORY: usize = 16 * 1024 * 1024;
-    let (authority, _received, server) = mock_http(response(
+    let (authority, server) = mock_http(
         "200 OK",
         json!({
             "userId": 10,
@@ -441,20 +452,20 @@ async fn bounded_response_runs_under_committed_fuel_and_memory_ceilings() {
             "title": "t".repeat(4 * 1024),
             "body": "b".repeat(16 * 1024)
         }),
-    ));
+    )?;
     let registry = BrokerProviderRegistry::load_with_options(
-        [component()],
+        [component()?],
         BrokerHostLimits {
             fuel: FUEL,
             max_memory_bytes: MEMORY,
             ..BrokerHostLimits::default()
         },
         None,
-        &owner_settings(&format!("http://{authority}/fixture")),
+        &owner_settings(&format!("http://{authority}/fixture"))?,
     )
     .await
     .expect("component describes under fixed resources");
-    let (assets, mut stdout) = streams();
+    let (assets, mut stdout) = streams()?;
     let reader = thread::spawn(move || {
         let mut line = String::new();
         stdout.read_to_string(&mut line).expect("read JSON stdout");
@@ -467,7 +478,7 @@ async fn bounded_response_runs_under_committed_fuel_and_memory_ceilings() {
                 "jsonplaceholder.posts.get",
                 json!({"postId": 100}),
                 profile(&authority, "GET"),
-            ),
+            )?,
             None,
             assets,
         )
@@ -480,16 +491,17 @@ async fn bounded_response_runs_under_committed_fuel_and_memory_ceilings() {
     );
     assert_eq!(output.capability.as_str(), "jsonplaceholder.posts.get");
     assert_eq!(output.http_calls.len(), 1);
-    server.join().expect("fixture exits");
+    server.join().expect("fixture exits")?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wrong_authority_and_plaintext_policy_fail_before_network() {
+async fn wrong_authority_and_plaintext_policy_fail_before_network() -> TestResult {
     let registry = BrokerProviderRegistry::load_with_options(
-        [component()],
+        [component()?],
         BrokerHostLimits::default(),
         None,
-        &owner_settings("http://127.0.0.1:9"),
+        &owner_settings("http://127.0.0.1:9")?,
     )
     .await
     .expect("broker loads component");
@@ -512,7 +524,7 @@ async fn wrong_authority_and_plaintext_policy_fail_before_network() {
                     "jsonplaceholder.posts.get",
                     json!({"postId": 1}),
                     constraints,
-                ),
+                )?,
                 None,
                 AssetInputs::default(),
             )
@@ -524,4 +536,5 @@ async fn wrong_authority_and_plaintext_policy_fail_before_network() {
         ));
         assert!(failure.http_calls.is_empty());
     }
+    Ok(())
 }

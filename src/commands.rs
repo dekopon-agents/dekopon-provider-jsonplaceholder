@@ -1,8 +1,7 @@
 //! Pure clap proposals for the `placeholder` word; stdin is consumed only by authorized invoke.
-use crate::{COMMAND_WORD, CreatePost, GetPost, JsonPlaceholder};
+use crate::{COMMAND_WORD, CreatePost, CreatePostInput, GetPost, GetPostInput, JsonPlaceholder};
 use dekopon_provider_sdk::clap::{Args, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
-use serde_json::json;
 
 #[derive(Parser)]
 #[command(name = COMMAND_WORD, version, about = "Read and create JSONPlaceholder posts")]
@@ -47,9 +46,9 @@ pub(crate) fn propose(
     stdin_piped: bool,
 ) -> Result<Proposal<JsonPlaceholder>, Usage> {
     match args.resource {
-        Resource::Posts(Posts::Get(get)) => Ok(Proposal::to::<GetPost>(
-            serde_json::from_value(json!({"postId": get.post_id})).expect("clap get input"),
-        )),
+        Resource::Posts(Posts::Get(get)) => Ok(Proposal::to::<GetPost>(GetPostInput {
+            post_id: get.post_id,
+        })),
         Resource::Posts(Posts::Create(create)) => {
             let piped = create.body == "-";
             if piped && !stdin_piped {
@@ -57,15 +56,12 @@ pub(crate) fn propose(
                     "placeholder posts create --body -: nothing was piped in",
                 ));
             }
-            Ok(Proposal::to::<CreatePost>(
-                serde_json::from_value(json!({
-                    "userId": create.user_id,
-                    "title": create.title,
-                    "body": &create.body,
-                    "stdinPiped": piped,
-                }))
-                .expect("clap create input"),
-            ))
+            Ok(Proposal::to::<CreatePost>(CreatePostInput {
+                user_id: create.user_id,
+                title: create.title,
+                body: create.body,
+                stdin_piped: piped,
+            }))
         }
     }
 }
@@ -123,7 +119,9 @@ mod tests {
                 ],
                 false
             ),
-            CommandRunOutcome::Failed { .. }
+            CommandRunOutcome::Failed { error }
+                if error.code == "usage"
+                    && error.message == "placeholder posts create --body -: nothing was piped in"
         ));
     }
 
