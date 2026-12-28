@@ -10,34 +10,20 @@ use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLe
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 
-fn principal(id: &str) -> PrincipalId {
-    id.parse().expect("fixed principal")
-}
-fn capability(id: &str) -> CapabilityId {
-    id.parse().expect("fixed capability")
-}
-fn request(id: &str, capability_id: &str, input: serde_json::Value) -> InvocationRequest {
-    InvocationRequest {
-        id: id.parse().expect("fixed invocation"),
-        capability: capability(capability_id),
-        trace_parent: TraceParent::new([7; 16], [3; 8], 1).expect("trace"),
-        secret_use: None,
-        input,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn read_only_catalog_and_cedar_deny_create_before_http() {
+async fn read_only_catalog_and_cedar_deny_create_before_http()
+-> Result<(), Box<dyn std::error::Error>> {
     let component =
         PathBuf::from(std::env::var_os("DEKOPON_PROVIDER_COMPONENT").expect("built component"));
     let registry = BrokerProviderRegistry::load([component], BrokerHostLimits::default())
         .await
         .expect("load component");
-    let get = capability("jsonplaceholder.posts.get");
-    let create = capability("jsonplaceholder.posts.create");
+    let get: CapabilityId = "jsonplaceholder.posts.get".parse()?;
+    let create: CapabilityId = "jsonplaceholder.posts.create".parse()?;
+    let caller: PrincipalId = "allowed-caller".parse()?;
     let provider: ProviderId = "jsonplaceholder".parse().expect("provider");
     let world = PolicyWorld::new(
-        [principal("allowed-caller")],
+        [caller.clone()],
         [
             (get.clone(), provider.clone()),
             (create.clone(), provider.clone()),
@@ -77,7 +63,7 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
     let audit = Arc::new(InMemoryAuditLog::new(16).expect("audit"));
     let broker = Broker::new(
         registry,
-        principal("broker-test"),
+        "broker-test".parse()?,
         PolicyEngine::new(policy, &world).expect("Cedar policy"),
         ConstraintCatalog::new([(get, constraints)]).expect("GET-only catalog"),
         IdentityDirectory::empty(),
@@ -86,11 +72,11 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
     )
     .expect("broker accepts an ungranted advertised write");
     let context = AuthenticatedContext::attested(
-        principal("allowed-caller"),
+        caller,
         Actor::Agent {
             agent: "placeholder-test".parse::<AgentId>().expect("agent"),
         },
-        principal("gateway"),
+        "gateway".parse()?,
         "drn:slack:user:t0123abc:u9xyz".parse().expect("route"),
     )
     .expect("attested context");
@@ -101,7 +87,13 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
             &context,
             None,
             None,
-            request("create-denied", create.as_str(), input),
+            InvocationRequest {
+                id: "create-denied".parse()?,
+                capability: create,
+                trace_parent: TraceParent::new([7; 16], [3; 8], 1)?,
+                secret_use: None,
+                input,
+            },
             AssetInputs::default(),
         )
         .await
@@ -118,4 +110,5 @@ async fn read_only_catalog_and_cedar_deny_create_before_http() {
     assert_eq!(denied.result.exit_status, None);
     let records = serde_json::to_string(&audit.records()).expect("audit JSON");
     assert!(!records.contains("private-piped-canary"));
+    Ok(())
 }
