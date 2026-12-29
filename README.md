@@ -2,6 +2,8 @@
 
 A narrow WebAssembly component that reads and creates bounded JSONPlaceholder posts through the broker-owned `dekopon:http/client@1.1.0` interface.
 
+Start with [a read-only offline broker](#read-a-post-offline) to fetch post 7 and see create refused.
+
 ## Authority and behavior
 
 The provider preserves two separate typed capabilities:
@@ -22,7 +24,7 @@ placeholder posts create --user-id 1 --title "hello" --body -   # reads piped in
 placeholder --help                                               # rendered by the guest, at exit 0
 ```
 
-The tree is the capability ID with the provider prefix swapped for the word: `placeholder posts get` proposes `jsonplaceholder.posts.get`. Each flag is the kebab-case of the wire field it fills, so `--post-id` is `postId`. `--help`, `--version`, and every usage error are rendered inside the component and authorize nothing. A well-formed argv becomes a *proposal* carrying exactly the input a direct invocation sends, and it travels the same constraint-set lookup and Cedar. ID ranges and byte limits are checked by the same invoke path, so `--post-id 0` parses and is then refused as `invalid-input` before any HTTP. `--body -` proposes only the `body: "-"` and `stdinPiped: true` markers; no piped bytes enter the proposal or audit record. Once create is authorized, invoke reads at most 4097 bytes from broker stdio, rejects bodies over 4096 bytes, and then sends HTTP. Direct invoke and the word share validation. Successful invocations write exactly one JSON line to stdout; failures write stderr and return a nonzero status. A GET-only grant does not authorize create.
+The tree is the capability ID with the provider prefix swapped for the word: `placeholder posts get` proposes `jsonplaceholder.posts.get`. Each flag is the kebab-case of the wire field it fills, so `--post-id` is `postId`. `--help`, `--version`, and every usage error are rendered inside the component and authorize nothing. A well-formed argv becomes a *proposal* carrying exactly the input a direct invocation sends, and goes through the same broker constraints and Cedar policy. ID ranges and byte limits are checked by the same invoke path, so `--post-id 0` parses and is then refused as `invalid-input` before any HTTP. `--body -` proposes only the `body: "-"` and `stdinPiped: true` markers; no piped bytes enter the proposal or audit record. Once create is authorized, invoke reads at most 4097 bytes from broker stdio, rejects bodies over 4096 bytes, and then sends HTTP. Direct invoke and the word share validation. Successful invocations write exactly one JSON line to stdout; failures write stderr and return a nonzero status. A GET-only grant does not authorize create.
 
 `endpoint` inputs and `--endpoint` flags are rejected on both verbs. The owner sets `providerSettings.jsonplaceholder.baseUrl` to change the API origin or add a path prefix.
 
@@ -63,54 +65,161 @@ Options:
 
 ## Broker configuration
 
-Read and write require independent constraint and Cedar entries; read authority never implies write authority.
+### Read a post offline
 
-An optional owner setting selects an HTTP(S) base with an optional path prefix:
+Run these blocks in order from the repository root in a Unix shell. With the
+[fixture helper](examples/offline.py), `placeholder posts get --post-id 7`
+returns post 7 from loopback. No account, secret, gateway service or release is needed.
 
-```yaml
+Use Python 3.9+, the [build tools](#build-and-inspect) and a free loopback port
+18087. This example was checked with component 0.7.1 and `dekopon-brokerd` 0.183.0.
+On a fresh machine, put the broker on PATH with
+`cargo +1.100.1 install --locked dekopon-brokerd --version 0.183.0` and cache the
+provider dependencies with `cargo fetch --locked` before going offline.
+
+Build the component and enter a private scratch directory.
+
+```sh
+cargo build --offline --locked --release --target wasm32-unknown-unknown
+demo=$(mktemp -d /tmp/placeholder.XXXXXXXX)
+wasm-tools component new target/wasm32-unknown-unknown/release/dekopon_jsonplaceholder_provider.wasm \
+  -o "$demo/jsonplaceholder-provider.wasm"
+cp examples/offline.py "$demo/"
+cd "$demo"
+```
+
+This temporary broker maps your Unix UID to a fixture gateway that can attest
+only the synthetic subject below. The helper supplies that subject and agent
+`demo` on each command. Keep this identity mapping local to the exercise.
+
+```sh
+cat >broker.yaml <<EOF
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: broker.sock
+providers: [jsonplaceholder-provider.wasm]
+identities:
+  - uid: $(id -u)
+    principal: fixture-gateway
+    attestor: { namespaces: ["drn:fauxlack:user:fixture:udemo"] }
+principals:
+  fixture-user:
+    subjects: ["drn:fauxlack:user:fixture:udemo"]
+policiesPath: policy.cedar
 providerSettings:
   jsonplaceholder:
-    baseUrl: https://fixture.example.test/jsonplaceholder
+    baseUrl: http://127.0.0.1:18087/fixture
+capabilities:
+  jsonplaceholder:
+    constraints:
+      timeoutMs: 5000
+      http:
+        allowedHosts: ["127.0.0.1:18087"]
+        allowPlaintextLoopback: true
+        maxRequests: 1
+        maxRequestBytes: 8192
+        maxResponseBytes: 65536
+    capabilities:
+      jsonplaceholder.posts.get:
+        constraints:
+          http: { allowedMethods: [GET] }
+EOF
+
+cat >policy.cedar <<'EOF'
+@id("prompt-demo")
+permit(
+  principal == Dekopon::Principal::"fixture-user",
+  action == Dekopon::Action::"agent.prompt",
+  resource == Dekopon::Agent::"demo"
+) when { context.via == "fixture-gateway" };
+
+@id("read-post")
+permit(
+  principal == Dekopon::Principal::"fixture-user",
+  action == Dekopon::Action::"jsonplaceholder.posts.get",
+  resource == Dekopon::Provider::"jsonplaceholder"
+);
+EOF
+
+chmod 600 broker.yaml policy.cedar jsonplaceholder-provider.wasm
+dekopon-brokerd check --materialized broker.yaml
+python3 offline.py placeholder posts get --post-id 7
 ```
 
-Absent settings or `{}` use `https://jsonplaceholder.typicode.com`. The SDK rejects userinfo, query,
-fragment, whitespace, missing or non-HTTP schemes, non-string values, and unknown settings keys
-before any request. A trailing slash is trimmed and request paths append to the configured prefix.
-The broker remains the destination-policy boundary: `allowedHosts` must grant the exact authority,
-and plaintext loopback requires `allowPlaintextLoopback`. This provider has no credentials; settings
-do not grant credential destinations or HTTP authority.
+The check ends in `ok`. The helper starts and stops the broker and fixture for
+each command. Expect one `GET /fixture/posts/7` (200) and this stdout line.
+
+```json
+{"post":{"body":"mock body","id":7,"title":"mock title","userId":2}}
+```
+
+Try creating a post before adding write access.
+
+```sh
+python3 offline.py placeholder posts create --user-id 1 --title hello --body "first post"
+```
+
+The broker refuses the command with status 127 and no HTTP request.
+
+```text
+dekopon-shell: placeholder: jsonplaceholder.posts.create isn't granted in this chat. Granted here: jsonplaceholder.posts.get. `placeholder --help` shows command syntax.
+```
+
+### Optionally allow one POST per create
+
+Append both entries once in the same scratch directory. The YAML adds a sibling
+of `jsonplaceholder.posts.get` under `capabilities.jsonplaceholder.capabilities`.
+Each action has its own method and inherits the same host, timeout and byte
+limits. The broker reads effect and risk from the component manifest.
+
+```sh
+cat >>broker.yaml <<'EOF'
+      jsonplaceholder.posts.create:
+        constraints:
+          http: { allowedMethods: [POST] }
+EOF
+
+cat >>policy.cedar <<'EOF'
+
+@id("create-post")
+permit(
+  principal == Dekopon::Principal::"fixture-user",
+  action == Dekopon::Action::"jsonplaceholder.posts.create",
+  resource == Dekopon::Provider::"jsonplaceholder"
+);
+EOF
+
+dekopon-brokerd check --materialized broker.yaml
+python3 offline.py placeholder posts create --user-id 1 --title hello --body "first post"
+```
+
+Expect `ok`, one `POST /fixture/posts` (201) and the synthetic echo below.
+The fixture checks the three request fields and stores nothing.
+
+```json
+{"post":{"body":"first post","id":101,"title":"hello","userId":1}}
+```
+
+### Match the destination
+
+The fixture override puts the prefix in `providerSettings.jsonplaceholder.baseUrl`
+and only the exact host and port in `allowedHosts`. A trailing slash is trimmed
+before the provider appends `/posts/7` or `/posts`. Plaintext loopback also requires
+`allowPlaintextLoopback: true`.
+
+For the default HTTPS service, omit the `providerSettings` block (or set
+`jsonplaceholder: {}` inside it) and replace the two destination lines under
+`capabilities.jsonplaceholder.constraints.http` together. Keep the limits and
+per-action methods above. This configuration targets the public service, so
+leave it out of the offline exercise.
 
 ```yaml
-constraintSets:
-  jsonplaceholder.posts.get:
-    provider: jsonplaceholder
-    effect: read-only
-    risk: Low
-    constraints:
-      timeoutMs: 5000
-      maxOutputBytes: 65536
-      http:
-        allowedHosts: [jsonplaceholder.typicode.com]
-        allowedMethods: [GET]
-        maxRequests: 1
-        maxRequestBytes: 8192
-        maxResponseBytes: 65536
-        allowPlaintextLoopback: false
-  jsonplaceholder.posts.create:
-    provider: jsonplaceholder
-    effect: external-write
-    risk: Medium
-    constraints:
-      timeoutMs: 5000
-      maxOutputBytes: 65536
-      http:
-        allowedHosts: [jsonplaceholder.typicode.com]
-        allowedMethods: [POST]
-        maxRequests: 1
-        maxRequestBytes: 8192
-        maxResponseBytes: 65536
-        allowPlaintextLoopback: false
+allowedHosts: [jsonplaceholder.typicode.com]
+allowPlaintextLoopback: false
 ```
+
+The SDK rejects userinfo, query, fragment, whitespace, missing or non-HTTP(S)
+schemes, non-string values and unknown settings keys before any request.
+Settings grant no HTTP authority or credential destinations.
 
 The provider needs no secrets. Paths, queries, headers, bodies, transport errors, inputs, and outputs must not be copied into audit records; the broker may record sanitized method, authority, status, and byte-count metadata.
 
